@@ -374,22 +374,26 @@ def build_binary():
     sbin_path = pathlib.Path(str(BIN) + ".S")
     bin_data = bytes(out)
     s_lines = [
-        "/* /* Data converted from components/app_display/src/s3_assets.bin */ */",
+        "/* Data converted from components/app_display/src/s3_assets.bin */",
         ".data",
         "#if !defined (__APPLE__) && !defined (__linux__)",
         ".section .rodata.embedded",
         "#endif",
         ".global s3_assets_bin",
+        ".global _binary_s3_assets_bin_start",
+        ".global _binary_s3_assets_bin_end",
+        ".global s3_assets_bin_length",
         "s3_assets_bin:",
+        "_binary_s3_assets_bin_start:",
     ]
     # Write the binary as .byte directives, 16 bytes per line.
     for i in range(0, len(bin_data), 16):
         chunk = bin_data[i:i+16]
-        hex_bytes = " ".join(f"0{b:02x}" for b in chunk)
+        hex_bytes = ", ".join(f"0x{b:02x}" for b in chunk)
         s_lines.append(f".byte {hex_bytes}")
     # End labels.
     s_lines.append("_binary_s3_assets_bin_end:")
-    s_lines.append(f"_binary_s3_assets_bin_size: .{len(bin_data)}")
+    s_lines.append(f".set s3_assets_bin_length, {len(bin_data)}")
     _write_if_changed(sbin_path, "\n".join(s_lines).encode("utf-8"))
 
     return len(fonts), len(records), len(id_map), len(out)

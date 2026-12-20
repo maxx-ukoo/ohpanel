@@ -67,3 +67,5 @@ docs/TODO.md
 # Sonoff's firmware, not ours to publish
 boards/nspanel/nextion/stock/
 /docs/example
+/components/app_display/src/s3_assets.bin.S
+/components/app_display/src/s3_assets.bin
