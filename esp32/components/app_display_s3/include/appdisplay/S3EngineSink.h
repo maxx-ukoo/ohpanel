@@ -7,6 +7,7 @@
 
 #include "appdisplay/Engine.h"
 #include "appdisplay/S3Renderer.h"
+#include "appdisplay/S3LVGLRenderer.h"
 #include "nextion/Protocol.h"
 
 #include <string>
@@ -16,7 +17,7 @@ namespace appdisplay::s3 {
 
 class S3EngineSink : public appdisplay::Sink {
  public:
-  explicit S3EngineSink(S3Renderer *renderer);
+  S3EngineSink(S3Renderer *renderer, S3LVGLRenderer *lvgl_renderer);
   ~S3EngineSink() override = default;
 
   void send(const std::string &command) override;
@@ -30,6 +31,7 @@ class S3EngineSink : public appdisplay::Sink {
 
  private:
   S3Renderer *renderer_;
+  S3LVGLRenderer *lvgl_renderer_;
   std::vector<nextion::Message> pending_;
   bool sendxy_on_ = false;  // sendxy=1 active: report raw touch points (confirmation screen)
 

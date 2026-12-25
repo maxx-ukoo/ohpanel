@@ -4,21 +4,21 @@
 
 #pragma once
 
-#include "appdisplay/S3Renderer.h"
 #include <driver/i2c_master.h>
+
+typedef struct lv_obj_t lv_obj_t;
 
 namespace appdisplay::s3 {
 
-// Initialize display hardware (RGB panel, ST7701S, backlight, touch)
-// Starts the display task
+// Initialize display hardware (RGB panel, ST7701S, LVGL, backlight, touch)
 bool display_hardware_init();
 
-// Set the S3Renderer instance (called from DisplayS3.cpp begin())
-void display_set_renderer(S3Renderer *renderer);
+lv_obj_t *display_screen();
 
-// Serialize renderer writes with panel framebuffer reads/copies.
-void display_framebuffer_lock();
+// Serialize renderer writes with LVGL display refreshes.
+bool display_framebuffer_lock();
 void display_framebuffer_unlock();
+void display_present();
 
 // Get touch coordinates
 bool display_get_touch(int16_t *x, int16_t *y, bool *pressed);

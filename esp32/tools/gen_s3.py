@@ -235,6 +235,21 @@ def derive():
     # Fixed-height shapes and groups need their visual centres on the square
     # screen. Move them together with their hotspots and manifest boxes.
     lpages, mpages = layout["pages"], manifest["boxes"]
+    if "home" in lpages:
+        home = lpages["home"]
+        clock = next((obj for obj in home.get("objects", []) if obj.get("n") == "clock"), None)
+        if clock:
+            clock_font = layout["fonts"][clock["f"]]
+            time_width = sum(
+                clock_font["widths"][ord(char) - clock_font["first"]] for char in "00:00"
+            )
+            clock_width = max(clock["w"], time_width + 6)
+            if clock_width > clock["w"]:
+                extra_width = clock_width - clock["w"]
+                _override_page(
+                    home, mpages.get("home"), "clock",
+                    clock["x"] - extra_width, clock["y"], clock_width, clock["h"],
+                )
     if "light" in lpages:
         pg = lpages["light"]
         bx = mpages.get("light")

@@ -187,9 +187,9 @@ static uint16_t blend565(uint16_t dst, uint16_t src, uint8_t alpha) {
 // S3Renderer construction / initialisation
 // ---------------------------------------------------------------------------
 
-S3Renderer::S3Renderer() : fw_(480), fh_(480) {
-  // Zero-initialise framebuffer (black).
-  std::memset(framebuffer_, 0, sizeof(framebuffer_));
+S3Renderer::S3Renderer(bool native_backend)
+    : framebuffer_(native_backend ? 0 : 480 * 480), native_backend_(native_backend) {
+  std::fill(framebuffer_.begin(), framebuffer_.end(), 0);
 }
 
 void S3Renderer::add_region(DirtyRect *regions, uint8_t &count, bool &full,
@@ -323,6 +323,7 @@ void S3Renderer::build() {
 void S3Renderer::load_page(const std::string &layout_page,
                            const ManifestPage &manifest_entry) {
   current_page_ = layout_page;
+  ++revision_;
 
   // Pictures and fonts are decoded into PSRAM. A page only draws its own set of
   // them, so drop the previous page's decodes instead of letting every visited
@@ -358,8 +359,12 @@ void S3Renderer::load_page(const std::string &layout_page,
   apply_visibility_defaults();
 
   bg_colour_ = 0;
-  redraw_page();
-  queue_dirty_rect({0, 0, fw_, fh_});
+  if (!native_backend_) {
+    redraw_page();
+    queue_dirty_rect({0, 0, fw_, fh_});
+  }
+  if (native_backend_)
+    return;
   {
     size_t nonblack = 0;
     uint16_t first = 0;
@@ -387,12 +392,26 @@ bool S3Renderer::set_text(const std::string &page, const std::string &name, cons
     vit->second.txt = text;
     changed = true;
   }
-  if (changed && vit != visible_objects_.end())
+  if (changed)
+    ++revision_;
+  if (changed && vit != visible_objects_.end() && !native_backend_)
     invalidate_rect(vit->second.x, vit->second.y, vit->second.w, vit->second.h);
   return changed;
 }
 
 void S3Renderer::refresh() {
+  if (native_backend_) {
+    if (repaint_full_) {
+      queue_dirty_rect({0, 0, fw_, fh_});
+    } else {
+      for (uint8_t i = 0; i < repaint_count_; ++i)
+        queue_dirty_rect(repaint_regions_[i]);
+    }
+    repaint_count_ = 0;
+    repaint_full_ = false;
+    dirty_ = false;
+    return;
+  }
   if (!dirty_)
     return;
 
@@ -503,8 +522,11 @@ void S3Renderer::update_object(const std::string &obj_name, const std::string &a
     obj.yc = static_cast<int16_t>(value);
   else if (attr == "txt")
     obj.txt = std::to_string(value);
-  invalidate_rect(old_x, old_y, old_w, old_h);
-  invalidate_rect(obj.x, obj.y, obj.w, obj.h);
+  if (!native_backend_) {
+    invalidate_rect(old_x, old_y, old_w, old_h);
+    invalidate_rect(obj.x, obj.y, obj.w, obj.h);
+  }
+  ++revision_;
 }
 
 void S3Renderer::update_object_attrs(const std::string &obj_name,
@@ -526,8 +548,11 @@ void S3Renderer::update_object_attrs(const std::string &obj_name,
   if (!txt.empty()) obj.txt = txt;
   if (wid >= 0) obj.wid = wid;
   if (hig >= 0) obj.hig = hig;
-  invalidate_rect(old_x, old_y, old_w, old_h);
-  invalidate_rect(obj.x, obj.y, obj.w, obj.h);
+  if (!native_backend_) {
+    invalidate_rect(old_x, old_y, old_w, old_h);
+    invalidate_rect(obj.x, obj.y, obj.w, obj.h);
+  }
+  ++revision_;
 }
 
 void S3Renderer::set_visible(const std::string &obj_name, bool visible) {
@@ -537,16 +562,45 @@ void S3Renderer::set_visible(const std::string &obj_name, bool visible) {
   if (it->second.visible == visible)
     return;
   it->second.visible = visible;
-  invalidate_rect(it->second.x, it->second.y, it->second.w, it->second.h);
+  if (!native_backend_)
+    invalidate_rect(it->second.x, it->second.y, it->second.w, it->second.h);
+  ++revision_;
 }
 
 void S3Renderer::set_all_visible(bool visible) {
   for (auto &[key, obj] : visible_objects_) {
     if (obj.visible != visible) {
       obj.visible = visible;
-      invalidate_rect(obj.x, obj.y, obj.w, obj.h);
+      if (!native_backend_)
+        invalidate_rect(obj.x, obj.y, obj.w, obj.h);
+      ++revision_;
     }
   }
+}
+
+const PageLayout *S3Renderer::current_layout() const {
+  const auto it = page_layout_.find(current_page_);
+  return it == page_layout_.end() ? nullptr : &it->second;
+}
+
+Font *S3Renderer::font_asset(int id) {
+  return ensure_font(id);
+}
+
+bool S3Renderer::picture_asset(int id, Picture &out) {
+  int16_t width = 0, height = 0;
+  const uint16_t *pixels = ensure_picture(id, width, height);
+  if (!pixels || width <= 0 || height <= 0)
+    return false;
+  const auto it = picture_cache_.find(id);
+  if (it == picture_cache_.end())
+    return false;
+  out.w = width;
+  out.h = height;
+  out.alpha = it->second.alpha;
+  out.rgb = it->second.rgb;
+  out.a = it->second.a;
+  return true;
 }
 
 // ---------------------------------------------------------------------------

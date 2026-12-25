@@ -5,6 +5,7 @@
 #include "appdisplay/Icons.h"
 #include "appdisplay/Logo.h"
 #include "appdisplay/S3Renderer.h"
+#include "appdisplay/S3LVGLRenderer.h"
 #include "appdisplay/S3Assets.h"
 #include "appdisplay/DisplayS3Hardware.h"
 #include "appdisplay/S3EngineSink.h"
@@ -22,6 +23,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -40,11 +42,13 @@ extern const uint32_t weather_icons_json_z_size, weather_icons_json_size;
 }
 
 static std::unique_ptr<appdisplay::s3::S3Renderer> g_renderer;
+static std::unique_ptr<appdisplay::s3::S3LVGLRenderer> g_lvgl_renderer;
 static std::unique_ptr<appdisplay::s3::Package> g_assets;
 static std::unique_ptr<appdisplay::Engine> g_engine;
 static std::unique_ptr<appdisplay::s3::S3EngineSink> g_sink;
 static QueueHandle_t g_queue = nullptr;
 static TaskHandle_t g_display_task_handle = nullptr;
+static std::atomic<bool> g_states_lost{false};
 static appdisplay::DisplaySettings g_settings;
 static appdisplay::PanelStatus g_status;
 static appdisplay::Hooks g_hooks;
@@ -62,7 +66,16 @@ struct Job {
 };
 
 static void post(Job *job) {
-    if (!g_queue || xQueueSend(g_queue, &job, 0) != pdPASS) delete job;
+    if (!g_queue || xQueueSend(g_queue, &job, 0) != pdPASS) {
+        if (job->kind == JobKind::State) {
+            g_states_lost = true;
+            ESP_LOGW("s3_display", "Dropping state job: %s", job->text.c_str());
+        } else {
+            ESP_LOGW("s3_display", "Queue full, dropping display job (kind %d)",
+                     static_cast<int>(job->kind));
+        }
+        delete job;
+    }
 }
 
 static bool inflate_asset(const unsigned char *z, size_t z_size, size_t size, std::string &out) {
@@ -139,7 +152,15 @@ static void send_touch_event(const std::string &page, const std::string &compone
 
 static void display_task(void *) {
     g_settings = appdisplay::display_settings(nullptr);
-    g_sink = std::make_unique<appdisplay::s3::S3EngineSink>(g_renderer.get());
+    lv_obj_t *screen = appdisplay::s3::display_screen();
+    if (!screen) {
+        ESP_LOGE("s3_display", "LVGL display screen is unavailable");
+        vTaskDelete(nullptr);
+        return;
+    }
+    g_lvgl_renderer = std::make_unique<appdisplay::s3::S3LVGLRenderer>(*g_renderer, screen);
+    g_sink = std::make_unique<appdisplay::s3::S3EngineSink>(
+        g_renderer.get(), g_lvgl_renderer.get());
 
     appdisplay::Callbacks cb;
     cb.state = [](const std::string &item, appoh::ItemState &out) { return appoh::state(item, out); };
@@ -188,7 +209,11 @@ static void display_task(void *) {
                        weather_icons_json_size, weather_json)) {
         ESP_LOGE("s3_display", "Failed to inflate Engine design assets");
     }
-    appdisplay::s3::display_framebuffer_lock();
+    if (!appdisplay::s3::display_framebuffer_lock()) {
+        ESP_LOGE("s3_display", "Failed to lock the display for initial rendering");
+        vTaskDelete(nullptr);
+        return;
+    }
     if (!g_engine->load_design(manifest_json.c_str(), weather_json.c_str())) {
         ESP_LOGE("s3_display", "Failed to load design into Engine");
     }
@@ -197,7 +222,8 @@ static void display_task(void *) {
     g_engine->link_down();
     g_engine->link_up();
     drain_sink_events();
-    g_renderer->refresh();
+    g_lvgl_renderer->sync();
+    appdisplay::s3::display_present();
     appdisplay::s3::display_framebuffer_unlock();
 
     bool pressed_before = false;
@@ -210,8 +236,14 @@ static void display_task(void *) {
 
     for (;;) {
         Job *job = nullptr;
-        if (xQueueReceive(g_queue, &job, pdMS_TO_TICKS(50)) == pdPASS && job) {
-            appdisplay::s3::display_framebuffer_lock();
+        xQueueReceive(g_queue, &job, pdMS_TO_TICKS(50));
+        if (!appdisplay::s3::display_framebuffer_lock()) {
+            if (job && job->kind == JobKind::State)
+                g_states_lost = true;
+            delete job;
+            continue;
+        }
+        if (job) {
             switch (job->kind) {
                 case JobKind::Config: g_engine->set_config(job->text); break;
                 case JobKind::Status: g_status = std::move(job->status); g_engine->set_status(g_status); break;
@@ -223,8 +255,6 @@ static void display_task(void *) {
                 case JobKind::Message: g_engine->on_message(job->message); break;
             }
             delete job;
-        } else {
-            appdisplay::s3::display_framebuffer_lock();
         }
 
         const int64_t now_ms = esp_timer_get_time() / 1000;
@@ -232,6 +262,11 @@ static void display_task(void *) {
         g_engine->tick(time(nullptr));
         g_engine->animate(now_ms);
         g_engine->idle(now_ms);
+
+        if (uxQueueMessagesWaiting(g_queue) == 0 && g_states_lost.exchange(false)) {
+            ESP_LOGW("s3_display", "States arrived faster than the display queue; redrawing from the state cache");
+            g_engine->redraw_states();
+        }
 
         int16_t touch_x = 0, touch_y = 0;
         bool touch_pressed = false;
@@ -352,7 +387,8 @@ static void display_task(void *) {
         }
 
         drain_sink_events();
-        g_renderer->refresh();
+        g_lvgl_renderer->sync();
+        appdisplay::s3::display_present();
         appdisplay::s3::display_framebuffer_unlock();
     }
 }
@@ -409,7 +445,7 @@ bool appdisplay::begin(const Config &config, Hooks hooks) {
         ESP_LOGE("s3_display", "Failed to load s3_assets.bin");
         return false;
     }
-    g_renderer = std::make_unique<appdisplay::s3::S3Renderer>();
+    g_renderer = std::make_unique<appdisplay::s3::S3Renderer>(true);
     std::string manifest_json, layout_json;
     if (!inflate_asset(display_manifest_json_z, display_manifest_json_z_size,
                        display_manifest_json_size, manifest_json) ||
@@ -436,7 +472,6 @@ bool appdisplay::begin(const Config &config, Hooks hooks) {
         ESP_LOGE("s3_display", "Failed to initialize display hardware");
         return false;
     }
-    appdisplay::s3::display_set_renderer(g_renderer.get());
     g_queue = xQueueCreate(32, sizeof(Job *));
     if (!g_queue) {
         ESP_LOGE("s3_display", "Failed to create display job queue");

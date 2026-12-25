@@ -11,6 +11,20 @@ from tools import gen_s3
 
 
 class S3LayoutTest(unittest.TestCase):
+    def test_home_clock_box_fits_the_full_time_format(self):
+        source = json.loads((ROOT / "www" / "layout-eu.json").read_text(encoding="utf-8"))
+        layout, _ = gen_s3.derive()
+
+        source_clock = next(
+            obj for obj in source["pages"]["home"]["objects"] if obj["n"] == "clock"
+        )
+        clock = next(obj for obj in layout["pages"]["home"]["objects"] if obj["n"] == "clock")
+        font = layout["fonts"][clock["f"]]
+        time_width = sum(font["widths"][ord(char) - font["first"]] for char in "00:00")
+
+        self.assertGreaterEqual(clock["w"], time_width)
+        self.assertEqual(clock["x"] + clock["w"], source_clock["x"] + source_clock["w"] + 15)
+
     def test_button_children_keep_their_offsets_from_tile(self):
         source = json.loads((ROOT / "www" / "layout-eu.json").read_text(encoding="utf-8"))
         layout, manifest = gen_s3.derive()

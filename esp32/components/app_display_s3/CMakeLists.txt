@@ -1,6 +1,8 @@
 set(S3_SRCS)
 set(S3_PRIV_INCLUDE_DIRS)
+set(S3_REQUIRES)
 if(OHPANEL_S3)
+    list(APPEND S3_REQUIRES esp_lvgl_port lvgl__lvgl)
     set(S3_BIN ${CMAKE_CURRENT_LIST_DIR}/src/s3_assets.bin)
     if(NOT EXISTS "${S3_BIN}")
         execute_process(
@@ -12,7 +14,8 @@ if(OHPANEL_S3)
         endif()
     endif()
 
-    set(S3_SRCS "src/DisplayS3.cpp" "src/S3Renderer.cpp" "src/S3Assets.cpp" "src/DisplayS3Hardware.cpp" "src/S3EngineSink.cpp")
+    set(S3_SRCS "src/DisplayS3.cpp" "src/S3Renderer.cpp" "src/S3LVGLRenderer.cpp" "src/S3Assets.cpp"
+                "src/DisplayS3Hardware.cpp" "src/S3EngineSink.cpp")
     set(S3_PRIV_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/boards/s3/board" "$ENV{IDF_PATH}/components/esp_mm/include"
                              "$ENV{IDF_PATH}/components/esp_lcd/include" "$ENV{IDF_PATH}/components/esp_lcd/interface"
                              "$ENV{IDF_PATH}/components/esp_lcd/rgb/include" "$ENV{IDF_PATH}/components/esp_hal_lcd/include"
@@ -28,6 +31,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES app_display app_openhab nextion_protocol qrcodegen esp_rom heap sound cjson esp_lcd esp_mm
              esp_driver_spi esp_driver_i2c esp_driver_gpio esp_driver_ledc esp_hal_lcd esp_hal_i2c
+             ${S3_REQUIRES}
              esp_hal_gpspi esp_hal_parlio hal esp_driver_parlio esp_hal_ledc
     PRIV_INCLUDE_DIRS ${S3_PRIV_INCLUDE_DIRS}
 )
