@@ -188,7 +188,11 @@ static void display_task(void *) {
                        weather_icons_json_size, weather_json)) {
         ESP_LOGE("s3_display", "Failed to inflate Engine design assets");
     }
-    appdisplay::s3::display_framebuffer_lock();
+    if (!appdisplay::s3::display_framebuffer_lock()) {
+        ESP_LOGE("s3_display", "Failed to lock the display for initial rendering");
+        vTaskDelete(nullptr);
+        return;
+    }
     if (!g_engine->load_design(manifest_json.c_str(), weather_json.c_str())) {
         ESP_LOGE("s3_display", "Failed to load design into Engine");
     }
@@ -198,6 +202,7 @@ static void display_task(void *) {
     g_engine->link_up();
     drain_sink_events();
     g_renderer->refresh();
+    appdisplay::s3::display_present();
     appdisplay::s3::display_framebuffer_unlock();
 
     bool pressed_before = false;
@@ -210,8 +215,12 @@ static void display_task(void *) {
 
     for (;;) {
         Job *job = nullptr;
-        if (xQueueReceive(g_queue, &job, pdMS_TO_TICKS(50)) == pdPASS && job) {
-            appdisplay::s3::display_framebuffer_lock();
+        xQueueReceive(g_queue, &job, pdMS_TO_TICKS(50));
+        if (!appdisplay::s3::display_framebuffer_lock()) {
+            delete job;
+            continue;
+        }
+        if (job) {
             switch (job->kind) {
                 case JobKind::Config: g_engine->set_config(job->text); break;
                 case JobKind::Status: g_status = std::move(job->status); g_engine->set_status(g_status); break;
@@ -223,8 +232,6 @@ static void display_task(void *) {
                 case JobKind::Message: g_engine->on_message(job->message); break;
             }
             delete job;
-        } else {
-            appdisplay::s3::display_framebuffer_lock();
         }
 
         const int64_t now_ms = esp_timer_get_time() / 1000;
@@ -353,6 +360,7 @@ static void display_task(void *) {
 
         drain_sink_events();
         g_renderer->refresh();
+        appdisplay::s3::display_present();
         appdisplay::s3::display_framebuffer_unlock();
     }
 }
@@ -432,11 +440,11 @@ bool appdisplay::begin(const Config &config, Hooks hooks) {
         ESP_LOGE("s3_display", "Failed to initialize renderer");
         return false;
     }
+    appdisplay::s3::display_set_renderer(g_renderer.get());
     if (!appdisplay::s3::display_hardware_init()) {
         ESP_LOGE("s3_display", "Failed to initialize display hardware");
         return false;
     }
-    appdisplay::s3::display_set_renderer(g_renderer.get());
     g_queue = xQueueCreate(32, sizeof(Job *));
     if (!g_queue) {
         ESP_LOGE("s3_display", "Failed to create display job queue");

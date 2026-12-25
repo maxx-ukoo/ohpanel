@@ -1,7 +1,7 @@
 /*
    S3 display hardware driver: ESP32-S3-4848S040 ST7701S RGB panel + GT911 touch.
-   Uses ESP-IDF LCD drivers: RGB panel for video, 9-bit bit-banged SPI for
-   ST7701S init (same sequence as the working Yoradio_lvgl reference), I2C for touch.
+   Uses LVGL for RGB panel refresh, 9-bit bit-banged SPI for ST7701S init
+   (same sequence as the working Yoradio_lvgl reference), and I2C for touch.
 */
 
 #include "appdisplay/DisplayS3Hardware.h"
@@ -14,11 +14,11 @@
 #include <driver/i2c_master.h>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
+#include <esp_lvgl_port.h>
 #include <esp_cache.h>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_memory_utils.h>
-#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
@@ -35,25 +35,25 @@ static constexpr size_t kFramebufferBytes = static_cast<size_t>(kWidth) * kHeigh
 
 // LCD panel handles
 static esp_lcd_panel_handle_t s_rgb_panel_handle = nullptr;
-static uint16_t *s_panel_fb = nullptr;
+static uint16_t *s_panel_fbs[2] = {};
 static SemaphoreHandle_t s_framebuffer_mutex = nullptr;
 static i2c_master_bus_handle_t s_i2c_bus_handle = nullptr;
 static i2c_master_dev_handle_t s_touch_dev_handle = nullptr;
+static lv_display_t *s_lvgl_display = nullptr;
+static lv_obj_t *s_scene_image = nullptr;
+static lv_image_dsc_t s_scene_image_desc = {};
 
-// Display task
-static TaskHandle_t s_display_task_handle = nullptr;
-static bool s_retry_full_copy = false;
+// Touch polling task
+static TaskHandle_t s_touch_task_handle = nullptr;
 
-// S3Renderer instance (set from appdisplay::begin, consumed by the display task)
+// Renderer framebuffer displayed by LVGL.
 static S3Renderer *volatile s_renderer = nullptr;
-
-// VSYNC callback to trigger framebuffer flush
-static volatile bool s_vsync_ready = false;
 
 // Touch state
 static bool s_touch_initialized = false;
 static int16_t s_touch_x = 0, s_touch_y = 0;
 static bool s_touch_pressed = false;
+static portMUX_TYPE s_touch_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // GT911 register definitions (matching TAMC_GT911.h)
 #define GT911_CONFIG_START          0x8047
@@ -75,21 +75,6 @@ static bool s_touch_pressed = false;
 #define ROTATION_INVERTED  1
 #define ROTATION_RIGHT     2
 #define ROTATION_NORMAL    3
-
-static bool IRAM_ATTR on_vsync_callback(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t *edata, void *user_ctx) {
-    (void)panel;
-    (void)edata;
-    (void)user_ctx;
-    s_vsync_ready = true;
-    if (s_display_task_handle != nullptr) {
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-        vTaskNotifyGiveFromISR(s_display_task_handle, &xHigherPriorityTaskWoken);
-        if (xHigherPriorityTaskWoken) {
-            portYIELD_FROM_ISR();
-        }
-    }
-    return false;
-}
 
 // ---------------------------------------------------------------------------
 // ST7701S 9-bit software SPI init (board pins CS=39, SCK=48, SDA=47)
@@ -211,46 +196,24 @@ static bool soft_reset_panel() {
 // RGB panel
 // ---------------------------------------------------------------------------
 
-static bool cache_writeback_region(const DirtyRect &rect) {
-    if (!s_panel_fb) {
-        return false;
-    }
-    const size_t offset = static_cast<size_t>(rect.y) * kWidth + rect.x;
-    const size_t span_pixels = static_cast<size_t>(rect.h - 1) * kWidth + rect.w;
-    const esp_err_t err = esp_cache_msync(
-        s_panel_fb + offset, span_pixels * sizeof(uint16_t),
-        ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_cache_msync failed: %s", esp_err_to_name(err));
-        return false;
+static bool fill_rgb565(uint16_t color) {
+    const size_t pixels = static_cast<size_t>(kWidth) * kHeight;
+    for (uint16_t *framebuffer : s_panel_fbs) {
+        if (!framebuffer) {
+            return false;
+        }
+        for (size_t i = 0; i < pixels; ++i) {
+            framebuffer[i] = color;
+        }
+        const esp_err_t err = esp_cache_msync(
+            framebuffer, kFramebufferBytes,
+            ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Initial framebuffer cache writeback failed: %s", esp_err_to_name(err));
+            return false;
+        }
     }
     return true;
-}
-
-static bool cache_writeback_full() {
-    return cache_writeback_region({0, 0, kWidth, kHeight});
-}
-
-static bool copy_rect_to_panel(const uint16_t *source, const DirtyRect &rect) {
-    if (!source || !s_panel_fb || rect.w <= 0 || rect.h <= 0)
-        return false;
-    for (int16_t row = 0; row < rect.h; ++row) {
-        const size_t offset = static_cast<size_t>(rect.y + row) * kWidth + rect.x;
-        std::memcpy(s_panel_fb + offset, source + offset,
-                    static_cast<size_t>(rect.w) * sizeof(uint16_t));
-    }
-    return cache_writeback_region(rect);
-}
-
-static bool fill_rgb565(uint16_t color) {
-    if (!s_panel_fb) {
-        return false;
-    }
-    const size_t pixels = static_cast<size_t>(kWidth) * kHeight;
-    for (size_t i = 0; i < pixels; ++i) {
-        s_panel_fb[i] = color;
-    }
-    return cache_writeback_full();
 }
 
 static bool init_rgb_panel() {
@@ -279,7 +242,7 @@ static bool init_rgb_panel() {
         .data_width = 16,
         .in_color_format = LCD_COLOR_FMT_RGB565,
         .out_color_format = LCD_COLOR_FMT_RGB565,
-        .num_fbs = 1,
+        .num_fbs = 2,
         .bounce_buffer_size_px = 0,
         .dma_burst_size = 64,
         .hsync_gpio_num = board::PIN_LCD_HSYNC,
@@ -312,16 +275,6 @@ static bool init_rgb_panel() {
         return false;
     }
 
-    // Register VSYNC callback (display task uses it as a refresh cadence).
-    esp_lcd_rgb_panel_event_callbacks_t cbs = {
-        .on_vsync = on_vsync_callback,
-    };
-    ret = esp_lcd_rgb_panel_register_event_callbacks(s_rgb_panel_handle, &cbs, nullptr);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to register VSYNC callback: %s", esp_err_to_name(ret));
-        return false;
-    }
-
     ret = esp_lcd_panel_reset(s_rgb_panel_handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to reset RGB panel: %s", esp_err_to_name(ret));
@@ -333,18 +286,99 @@ static bool init_rgb_panel() {
         return false;
     }
 
-    void *frame_buffer = nullptr;
-    ret = esp_lcd_rgb_panel_get_frame_buffer(s_rgb_panel_handle, 1, &frame_buffer);
-    if (ret != ESP_OK || frame_buffer == nullptr) {
+    void *frame_buffers[2] = {};
+    ret = esp_lcd_rgb_panel_get_frame_buffer(
+        s_rgb_panel_handle, 2, &frame_buffers[0], &frame_buffers[1]);
+    if (ret != ESP_OK || !frame_buffers[0] || !frame_buffers[1]) {
         ESP_LOGE(TAG, "Failed to get RGB panel framebuffer: %s", esp_err_to_name(ret));
         return false;
     }
-    s_panel_fb = static_cast<uint16_t *>(frame_buffer);
-    if (!esp_ptr_external_ram(s_panel_fb)) {
+    s_panel_fbs[0] = static_cast<uint16_t *>(frame_buffers[0]);
+    s_panel_fbs[1] = static_cast<uint16_t *>(frame_buffers[1]);
+    if (!esp_ptr_external_ram(s_panel_fbs[0]) || !esp_ptr_external_ram(s_panel_fbs[1])) {
         ESP_LOGW(TAG, "RGB panel framebuffer is NOT in PSRAM");
     }
     ESP_LOGI(TAG, "RGB panel initialized successfully, FB=%p bytes=%u",
-             static_cast<void *>(s_panel_fb), static_cast<unsigned>(kFramebufferBytes));
+             static_cast<void *>(s_panel_fbs[0]), static_cast<unsigned>(kFramebufferBytes));
+    return true;
+}
+
+static bool init_lvgl_display() {
+    if (!s_renderer ||
+        s_renderer->framebuffer_width() != kWidth ||
+        s_renderer->framebuffer_height() != kHeight ||
+        !s_renderer->framebuffer()) {
+        ESP_LOGE(TAG, "Renderer framebuffer must be %ux%u RGB565",
+                 static_cast<unsigned>(kWidth), static_cast<unsigned>(kHeight));
+        return false;
+    }
+
+    const lvgl_port_cfg_t lvgl_config = ESP_LVGL_PORT_INIT_CONFIG();
+    esp_err_t ret = lvgl_port_init(&lvgl_config);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize LVGL port: %s", esp_err_to_name(ret));
+        return false;
+    }
+
+    const lvgl_port_display_cfg_t display_config = {
+        .panel_handle = s_rgb_panel_handle,
+        .buffer_size = static_cast<uint32_t>(kWidth) * kHeight,
+        .double_buffer = false,
+        .hres = kWidth,
+        .vres = kHeight,
+        .monochrome = false,
+        .rotation = {},
+        .rounder_cb = nullptr,
+        .color_format = LV_COLOR_FORMAT_RGB565,
+        .flags = {
+            .buff_dma = false,
+            .buff_spiram = false,
+            .sw_rotate = false,
+            .swap_bytes = false,
+            .full_refresh = false,
+            .direct_mode = true,
+        },
+    };
+    const lvgl_port_display_rgb_cfg_t rgb_config = {
+        .flags = {
+            .bb_mode = false,
+            .avoid_tearing = true,
+        },
+    };
+    s_lvgl_display = lvgl_port_add_disp_rgb(&display_config, &rgb_config);
+    if (!s_lvgl_display) {
+        ESP_LOGE(TAG, "Failed to add RGB panel to LVGL");
+        return false;
+    }
+
+    s_scene_image_desc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_scene_image_desc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_scene_image_desc.header.w = kWidth;
+    s_scene_image_desc.header.h = kHeight;
+    s_scene_image_desc.header.stride = kWidth * sizeof(uint16_t);
+    s_scene_image_desc.data_size = kFramebufferBytes;
+    s_scene_image_desc.data = reinterpret_cast<const uint8_t *>(s_renderer->framebuffer());
+
+    if (!lvgl_port_lock(0)) {
+        ESP_LOGE(TAG, "Failed to lock LVGL while creating the S3 scene image");
+        return false;
+    }
+    lv_obj_t *screen = lv_display_get_screen_active(s_lvgl_display);
+    s_scene_image = lv_image_create(screen);
+    if (!s_scene_image) {
+        lvgl_port_unlock();
+        ESP_LOGE(TAG, "Failed to create the S3 scene image");
+        return false;
+    }
+    lv_image_set_src(s_scene_image, &s_scene_image_desc);
+    lv_obj_set_pos(s_scene_image, 0, 0);
+    lv_obj_set_size(s_scene_image, kWidth, kHeight);
+    lv_obj_set_style_pad_all(screen, 0, 0);
+    lv_obj_set_style_border_width(screen, 0, 0);
+    lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+    lvgl_port_unlock();
+
     return true;
 }
 
@@ -575,8 +609,11 @@ static void read_touch() {
     }
 
     uint8_t touch_count = point_info & 0x0F;
-    bool was_pressed = s_touch_pressed;
+    bool was_pressed;
+    portENTER_CRITICAL(&s_touch_mux);
+    was_pressed = s_touch_pressed;
     s_touch_pressed = (touch_count > 0);
+    portEXIT_CRITICAL(&s_touch_mux);
 
     if (s_touch_pressed && touch_count > 0) {
         // Read first touch point (7 bytes from 0x814F)
@@ -608,8 +645,10 @@ static void read_touch() {
         if (rotated_x >= kWidth) rotated_x = kWidth - 1;
         if (rotated_y >= kHeight) rotated_y = kHeight - 1;
 
+        portENTER_CRITICAL(&s_touch_mux);
         s_touch_x = rotated_x;
         s_touch_y = rotated_y;
+        portEXIT_CRITICAL(&s_touch_mux);
 
         ESP_LOGD(TAG, "TOUCH: transformed x=%d y=%d", s_touch_x, s_touch_y);
     } else if (was_pressed) {
@@ -623,66 +662,14 @@ static void read_touch() {
     }
 }
 
-// Display task: waits for VSYNC, then flushes the renderer framebuffer to the panel FB
-static void display_task(void *arg) {
+// Touch remains polled by the board driver; LVGL owns RGB panel refresh.
+static void touch_task(void *arg) {
     (void)arg;
-    ESP_LOGI(TAG, "Display task started");
-
-    // Wait for renderer to be initialized
-    while (s_renderer == nullptr) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
-    // Get framebuffer pointer from renderer
-    display_framebuffer_lock();
-    const uint16_t *fb = s_renderer->framebuffer();
-    const int fb_w = s_renderer->framebuffer_width();
-    const int fb_h = s_renderer->framebuffer_height();
-
-    ESP_LOGI(TAG, "Framebuffer: %dx%d at %p", fb_w, fb_h, static_cast<const void *>(fb));
-
-    // Prime the panel with the initial renderer content (panel FB was cleared to black).
-    if (s_panel_fb != nullptr && fb != nullptr && fb_w == kWidth && fb_h == kHeight) {
-        std::memcpy(s_panel_fb, fb, kFramebufferBytes);
-        cache_writeback_full();
-    }
-    display_framebuffer_unlock();
+    ESP_LOGI(TAG, "Touch task started");
 
     while (true) {
-        // Wait for VSYNC notification (or timeout)
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
-
-        if (s_vsync_ready) {
-            s_vsync_ready = false;
-            if (s_panel_fb != nullptr && fb != nullptr && fb_w == kWidth && fb_h == kHeight) {
-                display_framebuffer_lock();
-                const DirtyRect full{0, 0, kWidth, kHeight};
-                if (s_retry_full_copy) {
-                    s_retry_full_copy = !copy_rect_to_panel(fb, full);
-                    if (s_retry_full_copy)
-                        ESP_LOGE(TAG, "Full framebuffer retry failed");
-                } else {
-                    DirtyRect rects[S3Renderer::kMaxDirtyRectCount];
-                    const size_t count = s_renderer->take_dirty_rects(
-                        rects, S3Renderer::kMaxDirtyRectCount);
-                    for (size_t i = 0; i < count; ++i) {
-                        if (!copy_rect_to_panel(fb, rects[i])) {
-                            s_retry_full_copy = true;
-                            break;
-                        }
-                    }
-                    if (s_retry_full_copy) {
-                        s_retry_full_copy = !copy_rect_to_panel(fb, full);
-                        if (s_retry_full_copy)
-                            ESP_LOGE(TAG, "Full framebuffer retry failed");
-                    }
-                }
-                display_framebuffer_unlock();
-            }
-        }
-
-        // Also handle touch
         read_touch();
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
@@ -696,6 +683,16 @@ bool display_hardware_init() {
         return false;
     }
 
+    s_framebuffer_mutex = xSemaphoreCreateMutex();
+    if (!s_framebuffer_mutex) {
+        ESP_LOGE(TAG, "Failed to create framebuffer mutex");
+        return false;
+    }
+
+    if (!init_lvgl_display()) {
+        return false;
+    }
+
     if (!init_backlight()) {
         return false;
     }
@@ -706,24 +703,18 @@ bool display_hardware_init() {
         ESP_LOGW(TAG, "Touch initialization failed, continuing without touch");
     }
 
-    s_framebuffer_mutex = xSemaphoreCreateMutex();
-    if (!s_framebuffer_mutex) {
-        ESP_LOGE(TAG, "Failed to create framebuffer mutex");
-        return false;
-    }
-
-    // Create display task
+    // Create the touch polling task
     BaseType_t ret = xTaskCreatePinnedToCore(
-        display_task,
-        "s3_display",
+        touch_task,
+        "s3_touch",
         8192,
         nullptr,
-        5,  // Higher priority than main loop
-        &s_display_task_handle,
-        1   // Core 1 (typically for display)
+        4,
+        &s_touch_task_handle,
+        1
     );
     if (ret != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create display task");
+        ESP_LOGE(TAG, "Failed to create touch task");
         return false;
     }
 
@@ -736,21 +727,56 @@ void display_set_renderer(S3Renderer *renderer) {
     s_renderer = renderer;
 }
 
-void display_framebuffer_lock() {
-    if (s_framebuffer_mutex)
-        xSemaphoreTake(s_framebuffer_mutex, portMAX_DELAY);
+bool display_framebuffer_lock() {
+    if (!lvgl_port_lock(0)) {
+        ESP_LOGE(TAG, "Failed to lock LVGL for renderer access");
+        return false;
+    }
+    if (!s_framebuffer_mutex ||
+        xSemaphoreTake(s_framebuffer_mutex, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGE(TAG, "Failed to lock the renderer framebuffer");
+        lvgl_port_unlock();
+        return false;
+    }
+    return true;
 }
 
 void display_framebuffer_unlock() {
     if (s_framebuffer_mutex)
         xSemaphoreGive(s_framebuffer_mutex);
+    lvgl_port_unlock();
+}
+
+void display_present() {
+    if (!s_renderer || !s_scene_image)
+        return;
+
+    DirtyRect rects[S3Renderer::kMaxDirtyRectCount];
+    const size_t count = s_renderer->take_dirty_rects(rects, S3Renderer::kMaxDirtyRectCount);
+    for (size_t i = 0; i < count; ++i) {
+        const lv_area_t area = {
+            .x1 = rects[i].x,
+            .y1 = rects[i].y,
+            .x2 = static_cast<lv_coord_t>(rects[i].x + rects[i].w - 1),
+            .y2 = static_cast<lv_coord_t>(rects[i].y + rects[i].h - 1),
+        };
+        lv_obj_invalidate_area(s_scene_image, &area);
+    }
+    if (count > 0) {
+        const esp_err_t err = lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, nullptr);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to wake LVGL display task: %s", esp_err_to_name(err));
+        }
+    }
 }
 
 // Get touch coordinates
 bool display_get_touch(int16_t *x, int16_t *y, bool *pressed) {
+    portENTER_CRITICAL(&s_touch_mux);
     *x = s_touch_x;
     *y = s_touch_y;
     *pressed = s_touch_pressed;
+    portEXIT_CRITICAL(&s_touch_mux);
     return s_touch_initialized;
 }
 

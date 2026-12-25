@@ -19,6 +19,20 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.7.19~2
+  espressif/esp_lvgl_port:
+    component_hash: d16fdafdd68b6bd55f824fe8b63ccfad459c67edb00442c495666afaf462951b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.2'
+    - name: lvgl/lvgl
+      registry_url: https://components.espressif.com
+      require: public
+      version: '>=8,<10'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.9.3
   espressif/mdns:
     component_hash: b5b30022c46302eab89c1d2e3b6fb5918a627563a7462f0ee284b22b9a934967
     dependencies:
@@ -33,10 +47,19 @@ dependencies:
     source:
       type: idf
     version: 6.0.1
+  lvgl/lvgl:
+    component_hash: 096c69af22eaf8a2b721e3913da91918c5e6bf1a762a113ec01f401aa61337a0
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 9.2.2
 direct_dependencies:
 - defensiblelogic/lowzag
 - espressif/cjson
+- espressif/esp_lvgl_port
 - espressif/mdns
-manifest_hash: 2424a54788963695693d789f7dff33ab64e66f42fd0ed611e5843eddf0ca7417
+- lvgl/lvgl
+manifest_hash: 344854a5814ac16ba43570e04ea161a73b8179b32968a686cda5f077939431c1
 target: esp32s3
 version: 2.0.0
