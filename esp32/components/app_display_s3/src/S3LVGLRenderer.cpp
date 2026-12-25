@@ -83,13 +83,15 @@ bool S3LVGLRenderer::get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *d
   if (!glyph)
     return false;
 
+  *dsc = {};
   dsc->resolved_font = font;
-  dsc->adv_w = static_cast<uint16_t>(glyph->width * 16);
+  dsc->adv_w = glyph->width;
   dsc->box_w = static_cast<uint16_t>(glyph->left + glyph->width + glyph->right);
   dsc->box_h = static_cast<uint16_t>(view->source->height);
   dsc->ofs_x = -static_cast<int16_t>(glyph->left);
   dsc->ofs_y = 0;
   dsc->format = LV_FONT_GLYPH_FORMAT_A8;
+  dsc->is_placeholder = false;
   dsc->gid.index = code;
   return true;
 }
