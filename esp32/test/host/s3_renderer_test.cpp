@@ -48,6 +48,20 @@ bool initialize(appdisplay::s3::S3Renderer &renderer, const std::vector<uint8_t>
                        reinterpret_cast<const uint8_t *>(layout.data()), layout.size(), std::move(assets));
 }
 
+bool initialize_native_model(appdisplay::s3::S3Renderer &renderer,
+                             const std::vector<uint8_t> &data) {
+  auto assets = std::make_unique<appdisplay::s3::Package>();
+  if (!assets->open(data.data(), data.size()))
+    return false;
+  const std::string manifest =
+      R"({"screen":{"w":480,"h":480},"pages":{"test":{"id":7,"background":false}},"theme_vars":[]})";
+  const std::string layout =
+      R"({"pages":{"test":{"pic":0,"background":false,"objects":[{"n":"label","t":116,"x":8,"y":9,"w":40,"h":20,"pco":65535,"bco":0,"f":0,"txt":"old"}],"touch":[]}}})";
+  return renderer.init(reinterpret_cast<const uint8_t *>(manifest.data()), manifest.size(),
+                       reinterpret_cast<const uint8_t *>(layout.data()), layout.size(),
+                       std::move(assets));
+}
+
 Bounds ink_bounds(const appdisplay::s3::S3Renderer &renderer) {
   Bounds bounds;
   const uint16_t *pixels = renderer.framebuffer();
@@ -97,6 +111,28 @@ int main(int argc, char **argv) {
 
   auto renderer = std::make_unique<appdisplay::s3::S3Renderer>();
   CHECK(initialize(*renderer, data));
+
+  appdisplay::s3::S3Renderer native_model(true);
+  CHECK(initialize_native_model(native_model, data));
+  CHECK(native_model.framebuffer() == nullptr);
+  const auto page = native_model.manifest().pages.find("test");
+  CHECK(page != native_model.manifest().pages.end());
+  if (page != native_model.manifest().pages.end()) {
+    native_model.load_page("test", page->second);
+    CHECK(native_model.current_layout() != nullptr);
+    CHECK(native_model.set_text("test", "label", "updated"));
+    const uint32_t text_revision = native_model.revision();
+    native_model.update_object("test_label", "pco", 0x1234);
+    CHECK(native_model.revision() == text_revision + 1);
+    native_model.set_visible("test_label", false);
+    const auto label = native_model.visible_objects().find("test_label");
+    CHECK(label != native_model.visible_objects().end());
+    if (label != native_model.visible_objects().end()) {
+      CHECK(label->second.txt == "updated");
+      CHECK(label->second.pco == 0x1234);
+      CHECK(!label->second.visible);
+    }
+  }
 
   appdisplay::s3::Package fonts;
   CHECK(fonts.open(data.data(), data.size()));

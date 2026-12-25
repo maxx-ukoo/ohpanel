@@ -2,7 +2,7 @@ set(S3_SRCS)
 set(S3_PRIV_INCLUDE_DIRS)
 set(S3_REQUIRES)
 if(OHPANEL_S3)
-    list(APPEND S3_REQUIRES esp_lvgl_port)
+    list(APPEND S3_REQUIRES esp_lvgl_port lvgl__lvgl)
     set(S3_BIN ${CMAKE_CURRENT_LIST_DIR}/src/s3_assets.bin)
     if(NOT EXISTS "${S3_BIN}")
         execute_process(
@@ -14,7 +14,8 @@ if(OHPANEL_S3)
         endif()
     endif()
 
-    set(S3_SRCS "src/DisplayS3.cpp" "src/S3Renderer.cpp" "src/S3Assets.cpp" "src/DisplayS3Hardware.cpp" "src/S3EngineSink.cpp")
+    set(S3_SRCS "src/DisplayS3.cpp" "src/S3Renderer.cpp" "src/S3LVGLRenderer.cpp" "src/S3Assets.cpp"
+                "src/DisplayS3Hardware.cpp" "src/S3EngineSink.cpp")
     set(S3_PRIV_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/boards/s3/board" "$ENV{IDF_PATH}/components/esp_mm/include"
                              "$ENV{IDF_PATH}/components/esp_lcd/include" "$ENV{IDF_PATH}/components/esp_lcd/interface"
                              "$ENV{IDF_PATH}/components/esp_lcd/rgb/include" "$ENV{IDF_PATH}/components/esp_hal_lcd/include"

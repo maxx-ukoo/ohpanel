@@ -40,14 +40,9 @@ static SemaphoreHandle_t s_framebuffer_mutex = nullptr;
 static i2c_master_bus_handle_t s_i2c_bus_handle = nullptr;
 static i2c_master_dev_handle_t s_touch_dev_handle = nullptr;
 static lv_display_t *s_lvgl_display = nullptr;
-static lv_obj_t *s_scene_image = nullptr;
-static lv_image_dsc_t s_scene_image_desc = {};
 
 // Touch polling task
 static TaskHandle_t s_touch_task_handle = nullptr;
-
-// Renderer framebuffer displayed by LVGL.
-static S3Renderer *volatile s_renderer = nullptr;
 
 // Touch state
 static bool s_touch_initialized = false;
@@ -304,15 +299,6 @@ static bool init_rgb_panel() {
 }
 
 static bool init_lvgl_display() {
-    if (!s_renderer ||
-        s_renderer->framebuffer_width() != kWidth ||
-        s_renderer->framebuffer_height() != kHeight ||
-        !s_renderer->framebuffer()) {
-        ESP_LOGE(TAG, "Renderer framebuffer must be %ux%u RGB565",
-                 static_cast<unsigned>(kWidth), static_cast<unsigned>(kHeight));
-        return false;
-    }
-
     const lvgl_port_cfg_t lvgl_config = ESP_LVGL_PORT_INIT_CONFIG();
     esp_err_t ret = lvgl_port_init(&lvgl_config);
     if (ret != ESP_OK) {
@@ -351,28 +337,11 @@ static bool init_lvgl_display() {
         return false;
     }
 
-    s_scene_image_desc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_scene_image_desc.header.cf = LV_COLOR_FORMAT_RGB565;
-    s_scene_image_desc.header.w = kWidth;
-    s_scene_image_desc.header.h = kHeight;
-    s_scene_image_desc.header.stride = kWidth * sizeof(uint16_t);
-    s_scene_image_desc.data_size = kFramebufferBytes;
-    s_scene_image_desc.data = reinterpret_cast<const uint8_t *>(s_renderer->framebuffer());
-
     if (!lvgl_port_lock(0)) {
-        ESP_LOGE(TAG, "Failed to lock LVGL while creating the S3 scene image");
+        ESP_LOGE(TAG, "Failed to lock LVGL while preparing the display screen");
         return false;
     }
     lv_obj_t *screen = lv_display_get_screen_active(s_lvgl_display);
-    s_scene_image = lv_image_create(screen);
-    if (!s_scene_image) {
-        lvgl_port_unlock();
-        ESP_LOGE(TAG, "Failed to create the S3 scene image");
-        return false;
-    }
-    lv_image_set_src(s_scene_image, &s_scene_image_desc);
-    lv_obj_set_pos(s_scene_image, 0, 0);
-    lv_obj_set_size(s_scene_image, kWidth, kHeight);
     lv_obj_set_style_pad_all(screen, 0, 0);
     lv_obj_set_style_border_width(screen, 0, 0);
     lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
@@ -722,9 +691,8 @@ bool display_hardware_init() {
     return true;
 }
 
-// Set the S3Renderer instance (called from DisplayS3.cpp begin())
-void display_set_renderer(S3Renderer *renderer) {
-    s_renderer = renderer;
+lv_obj_t *display_screen() {
+    return s_lvgl_display ? lv_display_get_screen_active(s_lvgl_display) : nullptr;
 }
 
 bool display_framebuffer_lock() {
@@ -748,25 +716,11 @@ void display_framebuffer_unlock() {
 }
 
 void display_present() {
-    if (!s_renderer || !s_scene_image)
+    if (!s_lvgl_display)
         return;
-
-    DirtyRect rects[S3Renderer::kMaxDirtyRectCount];
-    const size_t count = s_renderer->take_dirty_rects(rects, S3Renderer::kMaxDirtyRectCount);
-    for (size_t i = 0; i < count; ++i) {
-        const lv_area_t area = {
-            .x1 = rects[i].x,
-            .y1 = rects[i].y,
-            .x2 = static_cast<lv_coord_t>(rects[i].x + rects[i].w - 1),
-            .y2 = static_cast<lv_coord_t>(rects[i].y + rects[i].h - 1),
-        };
-        lv_obj_invalidate_area(s_scene_image, &area);
-    }
-    if (count > 0) {
-        const esp_err_t err = lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, nullptr);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to wake LVGL display task: %s", esp_err_to_name(err));
-        }
+    const esp_err_t err = lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, nullptr);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to wake LVGL display task: %s", esp_err_to_name(err));
     }
 }
 

@@ -5,6 +5,7 @@
 #include "appdisplay/Icons.h"
 #include "appdisplay/Logo.h"
 #include "appdisplay/S3Renderer.h"
+#include "appdisplay/S3LVGLRenderer.h"
 #include "appdisplay/S3Assets.h"
 #include "appdisplay/DisplayS3Hardware.h"
 #include "appdisplay/S3EngineSink.h"
@@ -40,6 +41,7 @@ extern const uint32_t weather_icons_json_z_size, weather_icons_json_size;
 }
 
 static std::unique_ptr<appdisplay::s3::S3Renderer> g_renderer;
+static std::unique_ptr<appdisplay::s3::S3LVGLRenderer> g_lvgl_renderer;
 static std::unique_ptr<appdisplay::s3::Package> g_assets;
 static std::unique_ptr<appdisplay::Engine> g_engine;
 static std::unique_ptr<appdisplay::s3::S3EngineSink> g_sink;
@@ -139,7 +141,15 @@ static void send_touch_event(const std::string &page, const std::string &compone
 
 static void display_task(void *) {
     g_settings = appdisplay::display_settings(nullptr);
-    g_sink = std::make_unique<appdisplay::s3::S3EngineSink>(g_renderer.get());
+    lv_obj_t *screen = appdisplay::s3::display_screen();
+    if (!screen) {
+        ESP_LOGE("s3_display", "LVGL display screen is unavailable");
+        vTaskDelete(nullptr);
+        return;
+    }
+    g_lvgl_renderer = std::make_unique<appdisplay::s3::S3LVGLRenderer>(*g_renderer, screen);
+    g_sink = std::make_unique<appdisplay::s3::S3EngineSink>(
+        g_renderer.get(), g_lvgl_renderer.get());
 
     appdisplay::Callbacks cb;
     cb.state = [](const std::string &item, appoh::ItemState &out) { return appoh::state(item, out); };
@@ -201,7 +211,7 @@ static void display_task(void *) {
     g_engine->link_down();
     g_engine->link_up();
     drain_sink_events();
-    g_renderer->refresh();
+    g_lvgl_renderer->sync();
     appdisplay::s3::display_present();
     appdisplay::s3::display_framebuffer_unlock();
 
@@ -359,7 +369,7 @@ static void display_task(void *) {
         }
 
         drain_sink_events();
-        g_renderer->refresh();
+        g_lvgl_renderer->sync();
         appdisplay::s3::display_present();
         appdisplay::s3::display_framebuffer_unlock();
     }
@@ -417,7 +427,7 @@ bool appdisplay::begin(const Config &config, Hooks hooks) {
         ESP_LOGE("s3_display", "Failed to load s3_assets.bin");
         return false;
     }
-    g_renderer = std::make_unique<appdisplay::s3::S3Renderer>();
+    g_renderer = std::make_unique<appdisplay::s3::S3Renderer>(true);
     std::string manifest_json, layout_json;
     if (!inflate_asset(display_manifest_json_z, display_manifest_json_z_size,
                        display_manifest_json_size, manifest_json) ||
@@ -440,7 +450,6 @@ bool appdisplay::begin(const Config &config, Hooks hooks) {
         ESP_LOGE("s3_display", "Failed to initialize renderer");
         return false;
     }
-    appdisplay::s3::display_set_renderer(g_renderer.get());
     if (!appdisplay::s3::display_hardware_init()) {
         ESP_LOGE("s3_display", "Failed to initialize display hardware");
         return false;

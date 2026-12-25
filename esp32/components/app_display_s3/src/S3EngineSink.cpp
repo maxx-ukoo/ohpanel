@@ -18,7 +18,8 @@
 
 namespace appdisplay::s3 {
 
-S3EngineSink::S3EngineSink(S3Renderer *renderer) : renderer_(renderer) {}
+S3EngineSink::S3EngineSink(S3Renderer *renderer, S3LVGLRenderer *lvgl_renderer)
+    : renderer_(renderer), lvgl_renderer_(lvgl_renderer) {}
 
 void S3EngineSink::take_pending(std::vector<nextion::Message> &out) {
   out.swap(pending_);
@@ -400,6 +401,8 @@ void S3EngineSink::handle_page(int page_id) {
   for (const auto &[name, page] : manifest.pages) {
     if (page.id == page_id) {
       ESP_LOGI("s3_sink", "Page id %d -> %s", page_id, name.c_str());
+      if (lvgl_renderer_)
+        lvgl_renderer_->clear_scene();
       renderer_->load_page(name, page);
       // A real Nextion reports the loaded page (component "currentpage");
       // Engine::on_page_loaded() then draws the page's dynamic content.
@@ -433,40 +436,40 @@ void S3EngineSink::handle_ref_star() {
 }
 
 void S3EngineSink::handle_fill(int x, int y, int w, int h, int colour) {
-  if (!renderer_)
+  if (!lvgl_renderer_)
     return;
-  renderer_->immediate_fill(x, y, w, h, static_cast<uint16_t>(colour));
+  lvgl_renderer_->immediate_fill(x, y, w, h, static_cast<uint16_t>(colour));
 }
 
 void S3EngineSink::handle_cir(int x, int y, int r, int colour) {
-  if (!renderer_)
+  if (!lvgl_renderer_)
     return;
-  renderer_->immediate_cir(x, y, r, static_cast<uint16_t>(colour));
+  lvgl_renderer_->immediate_cir(x, y, r, static_cast<uint16_t>(colour));
 }
 
 void S3EngineSink::handle_cirs(int x, int y, int r, int colour) {
-  if (!renderer_)
+  if (!lvgl_renderer_)
     return;
-  renderer_->immediate_cirs(x, y, r, static_cast<uint16_t>(colour));
+  lvgl_renderer_->immediate_cir(x, y, r, static_cast<uint16_t>(colour));
 }
 
 void S3EngineSink::handle_xpic(int x, int y, int w, int h, int src_x, int src_y, int pic_id) {
-  if (!renderer_)
+  if (!lvgl_renderer_)
     return;
-  renderer_->immediate_xpic(x, y, w, h, src_x, src_y, pic_id);
+  lvgl_renderer_->immediate_xpic(x, y, w, h, src_x, src_y, pic_id);
 }
 
 void S3EngineSink::handle_picq(int x, int y, int w, int h, int pic_id) {
-  if (!renderer_)
+  if (!lvgl_renderer_)
     return;
-  renderer_->immediate_picq(x, y, w, h, pic_id);
+  lvgl_renderer_->immediate_picq(x, y, w, h, pic_id);
 }
 
 void S3EngineSink::handle_xstr(int x, int y, int w, int h, int font, int pco, int bco,
                                int xcen, int ycen, int sta, const std::string &text) {
-  if (!renderer_)
+  if (!lvgl_renderer_)
     return;
-  renderer_->immediate_xstr(x, y, w, h, font, pco, bco, xcen, ycen, sta, text);
+  lvgl_renderer_->immediate_xstr(x, y, w, h, font, pco, bco, xcen, ycen, sta, text);
 }
 
 void S3EngineSink::handle_th_vars(const std::string &var, int value) {

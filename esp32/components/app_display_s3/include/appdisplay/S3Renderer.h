@@ -127,14 +127,15 @@ inline std::string slider_value_name(const std::string &tag, bool moving) {
 }
 
 // ---------------------------------------------------------------------------
-// S3Renderer: 480×480 RGB565 framebuffer renderer
+// S3 layout and touch model. The framebuffer backend remains available for host
+// tests; firmware uses S3LVGLRenderer for screen output.
 // ---------------------------------------------------------------------------
 
 class S3Renderer {
  public:
   static constexpr size_t kMaxDirtyRectCount = 16;
 
-  S3Renderer();
+  explicit S3Renderer(bool native_backend = false);
   ~S3Renderer() = default;
 
   // Initialise from the inflated manifest and layout.
@@ -154,10 +155,10 @@ class S3Renderer {
   void load_page(const std::string &layout_page, const ManifestPage &manifest_entry);
 
   // Set an object's text on a page (whether or not it is the current page).
-  // Returns true if the text changed. Call refresh() once to redraw the page.
+  // Returns true if the text changed.
   bool set_text(const std::string &page, const std::string &name, const std::string &text);
 
-  // Redraw the current page from the framebuffer backing store.
+  // Refresh the host framebuffer backend; LVGL firmware consumes model revisions.
   void refresh();
 
   // Called by the display task after the Engine call returns; drains queued
@@ -180,9 +181,12 @@ class S3Renderer {
 
   // Current page name (layout/manifest page key).
   const std::string &current_page() const { return current_page_; }
+  const PageLayout *current_layout() const;
+  Font *font_asset(int id);
+  bool picture_asset(int id, Picture &out);
+  uint32_t revision() const { return revision_; }
 
-  // Immediate draws (called during Engine::send() before link-up, or from our own
-  // command processing). These draw directly into the framebuffer and persist.
+  // Immediate draws retained for the host framebuffer backend.
   void immediate_fill(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t colour);
   void immediate_cir(int16_t x, int16_t y, int16_t r, uint16_t colour);
   void immediate_cirs(int16_t x, int16_t y, int16_t r, uint16_t colour);
@@ -213,8 +217,8 @@ class S3Renderer {
   // synthesize_swipe(). Returns true if a swipe was detected (≥100px movement).
   bool synthesize_swipe();
 
-  // Accessors.
-  const uint16_t *framebuffer() const { return framebuffer_; }
+  // Accessors. The framebuffer is null when the native LVGL backend is selected.
+  const uint16_t *framebuffer() const { return framebuffer_.data(); }
   int16_t framebuffer_width() const { return fw_; }
   int16_t framebuffer_height() const { return fh_; }
   // Returns and clears the pending panel-update regions. Call while holding
@@ -316,7 +320,9 @@ class S3Renderer {
   // Framebuffer dimensions.
   int16_t fw_ = 480, fh_ = 480;
   // PSRAM framebuffer (always RGB565, 480×480).
-  uint16_t framebuffer_[480 * 480];
+  std::vector<uint16_t> framebuffer_;
+  bool native_backend_ = false;
+  uint32_t revision_ = 0;
   DirtyRect repaint_regions_[kMaxDirtyRectCount]{};
   uint8_t repaint_count_ = 0;
   bool repaint_full_ = false;
