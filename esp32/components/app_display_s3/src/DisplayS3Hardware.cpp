@@ -31,6 +31,7 @@ static const char *const TAG = "s3_display";
 
 static constexpr uint16_t kWidth = 480;
 static constexpr uint16_t kHeight = 480;
+static constexpr uint16_t kLvglBufferLines = 40;
 static constexpr size_t kFramebufferBytes = static_cast<size_t>(kWidth) * kHeight * sizeof(uint16_t);
 
 // LCD panel handles
@@ -308,7 +309,7 @@ static bool init_lvgl_display() {
 
     const lvgl_port_display_cfg_t display_config = {
         .panel_handle = s_rgb_panel_handle,
-        .buffer_size = static_cast<uint32_t>(kWidth) * kHeight,
+        .buffer_size = static_cast<uint32_t>(kWidth) * kLvglBufferLines,
         .double_buffer = false,
         .hres = kWidth,
         .vres = kHeight,
@@ -318,17 +319,17 @@ static bool init_lvgl_display() {
         .color_format = LV_COLOR_FORMAT_RGB565,
         .flags = {
             .buff_dma = false,
-            .buff_spiram = false,
+            .buff_spiram = true,
             .sw_rotate = false,
             .swap_bytes = false,
             .full_refresh = false,
-            .direct_mode = true,
+            .direct_mode = false,
         },
     };
     const lvgl_port_display_rgb_cfg_t rgb_config = {
         .flags = {
             .bb_mode = false,
-            .avoid_tearing = true,
+            .avoid_tearing = false,
         },
     };
     s_lvgl_display = lvgl_port_add_disp_rgb(&display_config, &rgb_config);

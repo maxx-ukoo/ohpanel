@@ -23,6 +23,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -47,6 +48,7 @@ static std::unique_ptr<appdisplay::Engine> g_engine;
 static std::unique_ptr<appdisplay::s3::S3EngineSink> g_sink;
 static QueueHandle_t g_queue = nullptr;
 static TaskHandle_t g_display_task_handle = nullptr;
+static std::atomic<bool> g_states_lost{false};
 static appdisplay::DisplaySettings g_settings;
 static appdisplay::PanelStatus g_status;
 static appdisplay::Hooks g_hooks;
@@ -64,7 +66,16 @@ struct Job {
 };
 
 static void post(Job *job) {
-    if (!g_queue || xQueueSend(g_queue, &job, 0) != pdPASS) delete job;
+    if (!g_queue || xQueueSend(g_queue, &job, 0) != pdPASS) {
+        if (job->kind == JobKind::State) {
+            g_states_lost = true;
+            ESP_LOGW("s3_display", "Dropping state job: %s", job->text.c_str());
+        } else {
+            ESP_LOGW("s3_display", "Queue full, dropping display job (kind %d)",
+                     static_cast<int>(job->kind));
+        }
+        delete job;
+    }
 }
 
 static bool inflate_asset(const unsigned char *z, size_t z_size, size_t size, std::string &out) {
@@ -227,6 +238,8 @@ static void display_task(void *) {
         Job *job = nullptr;
         xQueueReceive(g_queue, &job, pdMS_TO_TICKS(50));
         if (!appdisplay::s3::display_framebuffer_lock()) {
+            if (job && job->kind == JobKind::State)
+                g_states_lost = true;
             delete job;
             continue;
         }
@@ -249,6 +262,11 @@ static void display_task(void *) {
         g_engine->tick(time(nullptr));
         g_engine->animate(now_ms);
         g_engine->idle(now_ms);
+
+        if (uxQueueMessagesWaiting(g_queue) == 0 && g_states_lost.exchange(false)) {
+            ESP_LOGW("s3_display", "States arrived faster than the display queue; redrawing from the state cache");
+            g_engine->redraw_states();
+        }
 
         int16_t touch_x = 0, touch_y = 0;
         bool touch_pressed = false;
