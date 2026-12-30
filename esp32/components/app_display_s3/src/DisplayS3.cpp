@@ -53,6 +53,9 @@ static appdisplay::DisplaySettings g_settings;
 static appdisplay::PanelStatus g_status;
 static appdisplay::Hooks g_hooks;
 static std::string g_design_version;
+// When a swipe was recognised in the touch section: the delay the user sees
+// starts there (drain_sink_events measures it when the page has been drawn).
+static int64_t g_swipe_seen_us = 0;
 
 enum class JobKind : uint8_t { Config, Status, State, Start, Button, Relay, Options, Message };
 struct Job {
@@ -122,10 +125,19 @@ static void drain_sink_events() {
             g_engine->on_message(msg);
             if (page_change) {
                 const long long built = (esp_timer_get_time() - started) / 1000;
-                if (waited + built > 300)
-                    ESP_LOGW("s3_display", "slow page change: waited %lld ms, built in %lld ms", waited, built);
+                long long since_swipe = -1;
+                if (g_swipe_seen_us) {
+                    since_swipe = (esp_timer_get_time() - g_swipe_seen_us) / 1000;
+                    g_swipe_seen_us = 0;
+                }
+                const int queued = g_queue ? static_cast<int>(uxQueueMessagesWaiting(g_queue)) : 0;
+                if (waited + built > 300 || (since_swipe >= 0 && since_swipe > 300))
+                    ESP_LOGW("s3_display",
+                             "slow page change: waited %lld ms, built %lld ms, since swipe %lld ms, %d jobs queued",
+                             waited, built, since_swipe, queued);
                 else
-                    ESP_LOGD("s3_display", "page change: waited %lld ms, built in %lld ms", waited, built);
+                    ESP_LOGD("s3_display", "page change: waited %lld ms, built %lld ms, since swipe %lld ms",
+                             waited, built, since_swipe);
             }
         }
     }
@@ -252,14 +264,25 @@ static void display_task(void *) {
     for (;;) {
         Job *job = nullptr;
         xQueueReceive(g_queue, &job, pdMS_TO_TICKS(50));
+        const int64_t lock_wait_begin_us = esp_timer_get_time();   // however long the LVGL task is still rendering
         if (!appdisplay::s3::display_framebuffer_lock()) {
             if (job && job->kind == JobKind::State)
                 g_states_lost = true;
             delete job;
             continue;
         }
+        const int64_t lock_wait_us = esp_timer_get_time() - lock_wait_begin_us;
+        if (lock_wait_us > 150000)
+            ESP_LOGW("s3_perf", "waited %lld ms for the LVGL lock -- the LVGL task rendering?",
+                     lock_wait_us / 1000);
         const int64_t loop_begin_us = esp_timer_get_time();   // where an iteration's time goes
-        if (job) {
+        /* Every job that is waiting, not just the first: a swipe posted behind a
+           burst of state updates would otherwise wait a loop turn each, and a
+           turn costs tens of milliseconds -- most of the delay between a swipe
+           and its page. */
+        int jobs_this_turn = 0;
+        while (job) {
+            ++jobs_this_turn;
             switch (job->kind) {
                 case JobKind::Config: g_engine->set_config(job->text); break;
                 case JobKind::Status: g_status = std::move(job->status); g_engine->set_status(g_status); break;
@@ -271,6 +294,9 @@ static void display_task(void *) {
                 case JobKind::Message: g_engine->on_message(job->message); break;
             }
             delete job;
+            job = nullptr;
+            if (jobs_this_turn < 32)
+                xQueueReceive(g_queue, &job, 0);
         }
         const int64_t after_jobs_us = esp_timer_get_time();
 
@@ -373,6 +399,7 @@ static void display_task(void *) {
                             : (dy > 0 ? "down" : "up");
                         ESP_LOGD("s3_display", "SWIPE dx=%d dy=%d direction=%s page=%s",
                                  dx, dy, direction, down_page.c_str());
+                        g_swipe_seen_us = esp_timer_get_time();   // the delay the user sees starts here
                         send_touch_event(down_page, "swipe", direction);
                     } else if (tap && !down_component.empty()) {
                         const int16_t release_x = static_cast<int16_t>(480 - last_y);
@@ -414,11 +441,12 @@ static void display_task(void *) {
 
         // Over a quarter of a second of work in one turn: say where it went.
         // The LVGL task's own rendering happens after the unlock, in parallel,
-        // and is not part of these numbers.
+        // and is not part of these numbers (the lock wait above hints at it).
         if (after_present_us - loop_begin_us > 250000)
             ESP_LOGW("s3_perf",
-                     "slow loop %lld ms: jobs %lld, engine %lld, touch %lld, drain %lld, sync %lld, present %lld",
+                     "slow loop %lld ms: %d jobs (jobs %lld, engine %lld, touch %lld, drain %lld, sync %lld, present %lld)",
                      (after_present_us - loop_begin_us) / 1000,
+                     jobs_this_turn,
                      (after_jobs_us - loop_begin_us) / 1000,
                      (after_engine_us - after_jobs_us) / 1000,
                      (after_touch_us - after_engine_us) / 1000,
