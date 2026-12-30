@@ -9,6 +9,7 @@
 #include "nextion/Protocol.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -401,6 +402,9 @@ void S3EngineSink::handle_page(int page_id) {
   for (const auto &[name, page] : manifest.pages) {
     if (page.id == page_id) {
       ESP_LOGI("s3_sink", "Page id %d -> %s", page_id, name.c_str());
+      /* The LVGL renderer's font cache holds Font* that point into the
+         renderer's font_cache_, which load_page() clears right below: the
+         renderer's own caches must go first, or they would dangle. */
       if (lvgl_renderer_)
         lvgl_renderer_->clear_scene();
       renderer_->load_page(name, page);
@@ -411,6 +415,7 @@ void S3EngineSink::handle_page(int page_id) {
       msg.name = "nspanelevent";
       msg.text = "{\"page\": \"" + name + "\", \"component\": \"currentpage\", \"value\": \"pagechange\"}";
       pending_.push_back(std::move(msg));
+      page_sent_us_ = esp_timer_get_time();   // how long the change takes (drain_sink_events)
       return;
     }
   }

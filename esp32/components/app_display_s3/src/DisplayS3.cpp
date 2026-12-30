@@ -111,7 +111,22 @@ static void drain_sink_events() {
         if (msgs.empty()) break;
         for (const auto &msg : msgs) {
             ESP_LOGD("s3_sink", "Draining event to engine: %s", msg.text.c_str());
+            // How long a page change takes: from the "page <id>" command
+            // (S3EngineSink::handle_page) to the pagechange event reaching the
+            // engine, and how long drawing the page then takes
+            // (Engine::on_page_loaded -> render).
+            const bool page_change = msg.text.find("pagechange") != std::string::npos;
+            const int64_t started = esp_timer_get_time();
+            const long long waited =
+                page_change && g_sink->page_sent_us() ? (started - g_sink->page_sent_us()) / 1000 : 0;
             g_engine->on_message(msg);
+            if (page_change) {
+                const long long built = (esp_timer_get_time() - started) / 1000;
+                if (waited + built > 300)
+                    ESP_LOGW("s3_display", "slow page change: waited %lld ms, built in %lld ms", waited, built);
+                else
+                    ESP_LOGD("s3_display", "page change: waited %lld ms, built in %lld ms", waited, built);
+            }
         }
     }
 }
@@ -243,6 +258,7 @@ static void display_task(void *) {
             delete job;
             continue;
         }
+        const int64_t loop_begin_us = esp_timer_get_time();   // where an iteration's time goes
         if (job) {
             switch (job->kind) {
                 case JobKind::Config: g_engine->set_config(job->text); break;
@@ -256,6 +272,7 @@ static void display_task(void *) {
             }
             delete job;
         }
+        const int64_t after_jobs_us = esp_timer_get_time();
 
         const int64_t now_ms = esp_timer_get_time() / 1000;
         g_engine->clock(now_ms);
@@ -267,6 +284,7 @@ static void display_task(void *) {
             ESP_LOGW("s3_display", "States arrived faster than the display queue; redrawing from the state cache");
             g_engine->redraw_states();
         }
+        const int64_t after_engine_us = esp_timer_get_time();
 
         int16_t touch_x = 0, touch_y = 0;
         bool touch_pressed = false;
@@ -386,9 +404,27 @@ static void display_task(void *) {
             }
         }
 
+        const int64_t after_touch_us = esp_timer_get_time();
         drain_sink_events();
+        const int64_t after_drain_us = esp_timer_get_time();
         g_lvgl_renderer->sync();
+        const int64_t after_sync_us = esp_timer_get_time();
         appdisplay::s3::display_present();
+        const int64_t after_present_us = esp_timer_get_time();
+
+        // Over a quarter of a second of work in one turn: say where it went.
+        // The LVGL task's own rendering happens after the unlock, in parallel,
+        // and is not part of these numbers.
+        if (after_present_us - loop_begin_us > 250000)
+            ESP_LOGW("s3_perf",
+                     "slow loop %lld ms: jobs %lld, engine %lld, touch %lld, drain %lld, sync %lld, present %lld",
+                     (after_present_us - loop_begin_us) / 1000,
+                     (after_jobs_us - loop_begin_us) / 1000,
+                     (after_engine_us - after_jobs_us) / 1000,
+                     (after_touch_us - after_engine_us) / 1000,
+                     (after_drain_us - after_touch_us) / 1000,
+                     (after_sync_us - after_drain_us) / 1000,
+                     (after_present_us - after_sync_us) / 1000);
         appdisplay::s3::display_framebuffer_unlock();
     }
 }

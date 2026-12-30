@@ -66,6 +66,7 @@ class S3LVGLRenderer {
   void replay_immediate();
   void create_immediate(const ImmediateOp &op);
   void reset_assets();
+  void create_immediate_on_screen(lv_obj_t *scr, const ImmediateOp &op);
   static bool same_object(const LayoutObject &left, const LayoutObject &right);
 
   S3Renderer &model_;

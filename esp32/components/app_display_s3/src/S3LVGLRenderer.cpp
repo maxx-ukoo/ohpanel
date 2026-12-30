@@ -329,23 +329,70 @@ void S3LVGLRenderer::sync() {
     return;
 
   const bool page_changed = rendered_page_ != model_.current_page();
-  if (page_changed) {
-    lv_obj_clean(screen_);
-    reset_assets();
-    object_groups_.clear();
-    rendered_objects_.clear();
-    rendered_page_ = model_.current_page();
-  }
 
   const PageLayout *layout = model_.current_layout();
-  if (page_changed && layout && layout->background)
-    create_picture(screen_, 0, 0, 480, 480, layout->pic);
-  if (layout) {
+  if (!layout) {
+    // No layout, nothing to render
+    rendered_page_ = model_.current_page();
+    rendered_revision_ = model_.revision();
+    return;
+  }
+
+  if (page_changed) {
+    // Create new screen for atomic transition
+    lv_obj_t *new_screen = lv_obj_create(nullptr);
+    lv_obj_remove_style_all(new_screen);
+    lv_obj_set_style_bg_opa(new_screen, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(new_screen, lv_color_black(), 0);
+    lv_obj_set_size(new_screen, 480, 480);
+    lv_obj_remove_flag(new_screen, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Create background picture for new page
+    if (layout->background)
+      create_picture(new_screen, 0, 0, 480, 480, layout->pic);
+
+    // Render objects for new page on the new screen
     const auto &objects = model_.visible_objects();
     for (const std::string &key : layout->order) {
       const auto it = objects.find(key);
       if (it == objects.end() || it->second.type == ObjectType::Hotspot)
         continue;
+
+      lv_obj_t *container = lv_obj_create(new_screen);
+      lv_obj_remove_style_all(container);
+      lv_obj_set_style_bg_opa(container, LV_OPA_TRANSP, 0);
+      lv_obj_set_pos(container, 0, 0);
+      lv_obj_set_size(container, 480, 480);
+      lv_obj_remove_flag(container, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_remove_flag(container, LV_OBJ_FLAG_CLICKABLE);
+
+      create_object(container, it->second);
+      // Track for next comparison
+      rendered_objects_[key] = it->second;
+    }
+
+    // Replay immediate ops on new screen
+    for (const ImmediateOp &op : immediate_ops_)
+      create_immediate_on_screen(new_screen, op);
+
+    // Atomic screen load - LVGL switches in one step; we hold the LVGL lock,
+    // so no refresh can run mid-build and show a half-built page.
+    lv_obj_t *old_screen = screen_;
+    lv_scr_load(new_screen);
+    if (old_screen)
+      lv_obj_delete(old_screen);   // lv_scr_load does not delete it: no leak
+    screen_ = new_screen;
+    rendered_page_ = model_.current_page();
+    // The per-object containers were children of the old (deleted) screen.
+    object_groups_.clear();
+  } else {
+    // Same page - update existing objects in place
+    const auto &objects = model_.visible_objects();
+    for (const std::string &key : layout->order) {
+      const auto it = objects.find(key);
+      if (it == objects.end() || it->second.type == ObjectType::Hotspot)
+        continue;
+
       auto group = object_groups_.find(key);
       if (group == object_groups_.end()) {
         lv_obj_t *container = lv_obj_create(screen_);
@@ -357,6 +404,7 @@ void S3LVGLRenderer::sync() {
         lv_obj_remove_flag(container, LV_OBJ_FLAG_CLICKABLE);
         group = object_groups_.emplace(key, container).first;
       }
+
       auto previous = rendered_objects_.find(key);
       if (previous == rendered_objects_.end() ||
           !same_object(previous->second, it->second)) {
@@ -366,9 +414,38 @@ void S3LVGLRenderer::sync() {
       }
     }
   }
-  if (page_changed)
-    replay_immediate();
+
   rendered_revision_ = model_.revision();
+}
+
+void S3LVGLRenderer::create_immediate_on_screen(lv_obj_t *scr, const ImmediateOp &op) {
+  switch (op.kind) {
+    case ImmediateOp::Kind::Fill: {
+      lv_obj_t *box = lv_obj_create(scr);
+      style_box(box, op.colour, true);
+      lv_obj_set_pos(box, op.x, op.y);
+      lv_obj_set_size(box, op.w, op.h);
+      break;
+    }
+    case ImmediateOp::Kind::Circle: {
+      lv_obj_t *circle = lv_obj_create(scr);
+      style_box(circle, op.colour, true);
+      lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
+      lv_obj_set_pos(circle, op.x - op.radius, op.y - op.radius);
+      lv_obj_set_size(circle, op.radius * 2 + 1, op.radius * 2 + 1);
+      break;
+    }
+    case ImmediateOp::Kind::Picture:
+      create_picture(scr, op.x, op.y, op.w, op.h, op.pic_id, op.src_x, op.src_y);
+      break;
+    case ImmediateOp::Kind::Text:
+      if (op.sta == 0)
+        create_picture(scr, op.x, op.y, op.w, op.h, op.bco, op.x, op.y);
+      create_label(scr, op.x, op.y, op.w, op.h, op.font,
+                   static_cast<uint16_t>(op.pco), op.xcen, op.ycen, op.text,
+                   op.sta, static_cast<uint16_t>(op.bco));
+      break;
+  }
 }
 
 void S3LVGLRenderer::immediate_fill(int16_t x, int16_t y, int16_t w, int16_t h,

@@ -10,6 +10,7 @@
 #include "appdisplay/S3LVGLRenderer.h"
 #include "nextion/Protocol.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -29,11 +30,16 @@ class S3EngineSink : public appdisplay::Sink {
   // Whether sendxy=1 is active (confirmation screen reports raw touch points)
   bool sendxy_on() const { return sendxy_on_; }
 
+  // When the last "page <id>" command was handled (handle_page): the display
+  // task measures the page change with it (drain_sink_events).
+  int64_t page_sent_us() const { return page_sent_us_; }
+
  private:
   S3Renderer *renderer_;
   S3LVGLRenderer *lvgl_renderer_;
   std::vector<nextion::Message> pending_;
   bool sendxy_on_ = false;  // sendxy=1 active: report raw touch points (confirmation screen)
+  int64_t page_sent_us_ = 0;
 
   // Parse and execute a single Nextion command
   void execute_command(const std::string &command);
